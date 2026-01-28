@@ -1,0 +1,180 @@
+version: '3.8'
+
+services:
+  # Backend API Service
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: digital-human-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=production
+      - SERVER__HOST=0.0.0.0
+      - SERVER__PORT=8000
+      - SERVER__WORKERS=4
+      - REDIS__HOST=redis
+      - REDIS__PORT=6379
+      - MONGODB__URI=mongodb://mongodb:27017
+      - SRS__HOST=srs
+      - SRS__RTMP_PORT=1935
+      - SRS__HTTP_PORT=8080
+      - SRS__WEBRTC_PORT=8000
+    env_file:
+      - .env
+    volumes:
+      - ./backend:/app
+      - model-cache:/app/models
+      - logs:/app/logs
+    depends_on:
+      - redis
+      - mongodb
+      - srs
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Frontend Web App
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: digital-human-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: digital-human-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: redis-server --appendonly yes
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # MongoDB Database
+  mongodb:
+    image: mongo:7
+    container_name: digital-human-mongodb
+    ports:
+      - "27017:27017"
+    environment:
+      - MONGO_INITDB_DATABASE=digital_human
+    volumes:
+      - mongodb-data:/data/db
+      - ./scripts/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # SRS Media Server
+  srs:
+    image: ossrs/srs:5
+    container_name: digital-human-srs
+    ports:
+      - "1935:1935"    # RTMP
+      - "8080:8080"    # HTTP API
+      - "1985:1985"    # HTTP Server
+      - "8000:8000/udp" # WebRTC
+    volumes:
+      - ./srs/conf/srs.conf:/usr/local/srs/conf/srs.conf:ro
+      - srs-data:/usr/local/srs/objs
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+
+  # Nginx Reverse Proxy (Production)
+  nginx:
+    image: nginx:alpine
+    container_name: digital-human-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - ./frontend/dist:/usr/share/nginx/html:ro
+    depends_on:
+      - backend
+      - frontend
+      - srs
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+    profiles:
+      - production
+
+  # Prometheus Monitoring
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: digital-human-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+    profiles:
+      - monitoring
+
+  # Grafana Dashboard
+  grafana:
+    image: grafana/grafana:latest
+    container_name: digital-human-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - digital-human-network
+    profiles:
+      - monitoring
+
+networks:
+  digital-human-network:
+    driver: bridge
+
+volumes:
+  redis-data:
+  mongodb-data:
+  srs-data:
+  model-cache:
+  logs:
+  prometheus-data:
+  grafana-data:
